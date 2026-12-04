@@ -67,6 +67,7 @@ If a tool returns an error, read it and adapt — do not repeat the exact same f
 
 MAX_TOOL_RESULT = 30000  # chars of a tool result sent back to the model
 MAX_READ_LINES = 1500
+COMPACTION_THRESHOLD = 150000  # tokens; transcript is compacted above this
 
 
 class ToolError(Exception):
@@ -87,6 +88,14 @@ TOOL_SPECS = [
             "end_line": {"type": "integer", "description": "Last line to return (1-based)"},
         },
         "required": ["path"],
+          {
+       "name": "context_status",
+        "description": ("Report the conversation's estimated token usage: tokens used, "
+                        "tokens remaining before compaction, the compaction threshold, "
+                        "and percent used. Uses the exact same counter that compaction "
+                        "uses — the numbers reported here are what trigger compaction."),
+        "properties": {},
+        "required": [],
     },
     {
         "name": "write_file",
@@ -1061,6 +1070,27 @@ def tool_use_skill(ctx, name):
         return "error: no skill named %r — available: %s" % (name, known)
     return _truncate(skill["body"], 16000)
 
+def _context_status_dict(messages):
+    """Single source of truth for context usage. Both the tool and the
+    CLI meter call this, so there is no second, divergent estimate."""
+    used = _estimate_tokens(messages)
+    remaining = max(0, COMPACTION_THRESHOLD - used)
+    percent = (round((used / COMPACTION_THRESHOLD) * 100, 1)
+               if COMPACTION_THRESHOLD else 0.0)
+    return {
+        "used_tokens": used,
+        "remaining_tokens": remaining,
+        "compaction_threshold": COMPACTION_THRESHOLD,
+        "percent_used": percent,
+    }
+
+
+def tool_context_status(ctx):
+    messages = getattr(ctx, "messages", None)
+    if messages is None:
+        raise ToolError("no conversation is attached to this context")
+    return json.dumps(_context_status_dict(messages), indent=None)
+
 
 # --------------------------------------------------------------------------
 # Automations — scheduled jobs the agent creates for itself.
@@ -1344,6 +1374,7 @@ TOOL_FUNCS = {
     "make_automation": tool_make_automation,
     "list_automations": tool_list_automations,
     "remove_automation": tool_remove_automation,
+      "context_status": tool_context_status,
 }
 
 WRITE_TOOLS = {"write_file", "edit_file", "run_shell", "scaffold_project",
@@ -1964,9 +1995,15 @@ def _estimate_tokens(messages):
         for tc in m.get("tool_calls", []):
             total += len(json.dumps(tc.get("args") or {}))
     return total // 4
+  
+  def _print_context_meter(ctx, messages):
+    """One-line meter printed by the CLI after each turn."""
+    s = _context_status_dict(messages)
+    ctx.print_fn("Context: {:,} / {:,} tokens ({:.1f}%)".format(
+        s["used_tokens"], s["compaction_threshold"], s["percent_used"]))
 
 
-def _guard_context(messages, budget=150000):
+def _guard_context(messages, budget=COMPACTION_THRESHOLD):
     """Keep the transcript inside a sane token budget.
 
     Strategy: shrink OLD tool results first (they are the bulk and the
@@ -2010,7 +2047,7 @@ _COMPACT_SYSTEM = (
     "files, functions and values. Plain text, under 600 words.")
 
 
-def _compact_context(provider, system, messages, budget=150000,
+def _compact_context(provider, system, messages, budget=COMPACTION_THRESHOLD,
                      keep_head=2, keep_tail=10):
     """Real compaction: summarise the MIDDLE of the transcript, keep the
     head (original task) and the tail (recent work) verbatim.
@@ -2055,12 +2092,13 @@ def _compact_context(provider, system, messages, budget=150000,
 def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
     """Run one user turn (possibly many model/tool steps). Returns final text."""
     ctx.provider = provider
+    ctx.messages = messages  
     messages.append({"role": "user", "content": user_text})
     final_text = ""
     usage_in = usage_out = 0
     for _ in range(max_steps):
         _guard_context(messages)
-        if _estimate_tokens(messages) > 150000:
+         if _estimate_tokens(messages) > COMPACTION_THRESHOLD:
             _compact_context(provider, system or SYSTEM_PROMPT, messages)
         resp = None
         streamed = {"shown": False}
@@ -2405,6 +2443,7 @@ def main(argv=None):
         try:
             agent_turn(provider, ctx, messages, " ".join(ns.prompt),
                        max_steps=max_steps, system=system)
+            _print_context_meter(ctx, messages)
             save_session("last", messages)
         except ToolError as e:
             print("error: %s" % e, file=sys.stderr)
@@ -2482,6 +2521,7 @@ def main(argv=None):
             print("(custom command /%s)" % name)
         try:
             agent_turn(provider, ctx, messages, line, max_steps=max_steps, system=system)
+            _print_context_meter(ctx, messages)
             save_session("last", messages)
         except ToolError as e:
             print("error: %s" % e)
