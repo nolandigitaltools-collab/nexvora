@@ -961,7 +961,29 @@ class TestAutomations(unittest.TestCase):
         with self.assertRaises(la.ToolError):
             la.design_automation(provider, self.ctx, "do something hourly")
         self.assertEqual(la._load_automations(self.ctx), [])
+    def test_context_status_reports_threshold_and_remaining(self):
+        ctx = nexvora.Context(".")
+        ctx.messages = [{"role": "user", "content": "hello"}]
+        out = json.loads(nexvora.tool_context_status(ctx))
+        self.assertEqual(out["compaction_threshold"], nexvora.COMPACTION_THRESHOLD)
+        self.assertIn("used_tokens", out)
+        self.assertIn("remaining_tokens", out)
+        self.assertGreaterEqual(out["remaining_tokens"], 0)
 
+    def test_context_status_uses_the_same_counter_as_compaction(self):
+        # The hard requirement from the issue: same counter, not a second one.
+        ctx = nexvora.Context(".")
+        messages = [{"role": "user", "content": "a" * 400}]
+        ctx.messages = messages
+        out = json.loads(nexvora.tool_context_status(ctx))
+        self.assertEqual(out["used_tokens"], nexvora._estimate_tokens(messages))
+
+    def test_context_status_threshold_matches_guard_context_default(self):
+        # If someone changes the threshold in _guard_context but not the
+        # constant, this test fails — proving the two can never diverge.
+        import inspect
+        sig = inspect.signature(nexvora._guard_context)
+        self.assertEqual(sig.parameters["budget"].default, nexvora.COMPACTION_THRESHOLD)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
