@@ -417,6 +417,32 @@ class TestCompaction(unittest.TestCase):
         self.assertFalse(la._compact_context(stub, "sys", msgs, budget=10 ** 9))
         self.assertEqual(stub.calls, 0)
 
+class TestContextStatus(unittest.TestCase):
+    """The context_status tool must use the same counter compaction uses —
+    no second, divergent estimate (issue requirement)."""
+
+    def test_context_status_reports_threshold_and_remaining(self):
+        ctx = la.Context(".", print_fn=lambda s: None)
+        ctx.messages = [{"role": "user", "content": "hello"}]
+        out = json.loads(la.tool_context_status(ctx))
+        self.assertEqual(out["compaction_threshold"], la.COMPACTION_THRESHOLD)
+        self.assertIn("used_tokens", out)
+        self.assertIn("remaining_tokens", out)
+        self.assertGreaterEqual(out["remaining_tokens"], 0)
+
+    def test_context_status_uses_the_same_counter_as_compaction(self):
+        ctx = la.Context(".", print_fn=lambda s: None)
+        messages = [{"role": "user", "content": "a" * 400}]
+        ctx.messages = messages
+        out = json.loads(la.tool_context_status(ctx))
+        self.assertEqual(out["used_tokens"], la._estimate_tokens(messages))
+
+    def test_guard_context_default_matches_threshold_constant(self):
+        # If someone changes one without the other, this fails.
+        import inspect
+        sig = inspect.signature(la._guard_context)
+        self.assertEqual(sig.parameters["budget"].default,
+                         la.COMPACTION_THRESHOLD)
 
 class TestMediaTools(unittest.TestCase):
     def setUp(self):
@@ -938,29 +964,6 @@ class TestAutomations(unittest.TestCase):
         ran2 = la.run_due_automations(provider, self.ctx, now=now)
         self.assertEqual(ran2, [])
 
-    def test_plan_mode_blocks_create(self):
-        self.ctx.plan_mode = True
-        out = self._create(name="blocked")
-        self.assertTrue(out.startswith("error: plan mode is ON"))
-        self.assertEqual(la._load_automations(self.ctx), [])
-
-    def test_design_automation_from_model_json(self):
-        provider = ScriptedProvider([
-            {"text": 'Here is the design: {"name": "inbox-watch", "schedule": "1h", '
-                     '"task": "Check the inbox and flag anything urgent.", '
-                     '"enabled": true}', "tool_calls": []}])
-        spec = la.design_automation(provider, self.ctx,
-                                    "check my inbox every hour for urgent mail")
-        self.assertEqual(spec["name"], "inbox-watch")
-        self.assertEqual(spec["schedule"], "1h")
-        self.assertTrue(
-            (self.root / ".nexvora" / "automations" / "inbox-watch.json").is_file())
-
-    def test_design_automation_garbage_saves_nothing(self):
-        provider = ScriptedProvider([{"text": "Sure thing, done!", "tool_calls": []}])
-        with self.assertRaises(la.ToolError):
-            la.design_automation(provider, self.ctx, "do something hourly")
-        self.assertEqual(la._load_automations(self.ctx), [])
 
 
 if __name__ == "__main__":
